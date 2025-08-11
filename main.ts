@@ -12,18 +12,16 @@ import {
 interface ScheduledNote {
 	id: string;
 	path: string;
-	scheduleType: "daily" | "weekly" | "monthly" | "weekday" | "custom";
-	// For weekday scheduling
-	day?: string;
-	// For weekly scheduling
-	weeklyDay?: string;
+	scheduleType: "daily" | "weekly" | "monthly" | "custom"; // Simplified: 'weekday' merged into 'weekly'
+	// For weekly scheduling (covers what was 'weekday' too)
+	weeklyDay?: string; // e.g., "Monday", "Tuesday"
 	// For monthly scheduling
 	monthlyDay?: number; // 1-31, day of month
 	// For custom interval
 	intervalDays?: number;
 	startDate?: string; // ISO date string
 	// Common properties
-	lastOpened?: string; // ISO date string
+	lastOpened?: string; // ISO date string - tracks when it was last opened by the plugin
 	enabled: boolean;
 }
 
@@ -41,6 +39,7 @@ export default class DailyNoteScheduler extends Plugin {
 	async onload() {
 		await this.loadSettings();
 
+		// Command to add current note to schedule
 		this.addCommand({
 			id: "add-note-to-schedule",
 			name: "Add current note to schedule",
@@ -56,48 +55,126 @@ export default class DailyNoteScheduler extends Plugin {
 			},
 		});
 
+		// Command to open all *eligible* scheduled notes for today, regardless of whether they were opened before
 		this.addCommand({
-			id: "open-scheduled-note",
-			name: "Open scheduled notes for today",
+			id: "open-scheduled-note-today",
+			name: "Open eligible scheduled notes for today",
 			callback: () => {
+				// Use a short delay to ensure UI is ready, though onLayoutReady handles most cases
 				setTimeout(() => {
-					this.openScheduledNotes();
+					this.openEligibleScheduledNotes();
 				}, 100);
 			},
 		});
 
 		this.addSettingTab(new SchedulerSettingTab(this.app, this));
 
-		// On startup, open notes for today if they exist
+		// On startup, open notes for today if they exist.
+		// This runs after the layout is generally ready, ideal for initial checks.
 		this.app.workspace.onLayoutReady(() => {
+			// A small timeout can still be beneficial for ensuring all other plugins and UI elements
+			// are fully loaded and rendered before attempting to open files, preventing potential conflicts.
 			setTimeout(() => {
-				this.openScheduledNotes();
-			}, 100);
+				this.openScheduledNotesOnStartup();
+			}, 500); // Increased timeout slightly for robustness
 		});
 	}
 
-	private async openScheduledNotes() {
+	/**
+	 * Opens scheduled notes on startup, respecting the 'lastOpened' flag
+	 * to prevent reopening notes that were already opened by the plugin today.
+	 */
+	private async openScheduledNotesOnStartup() {
 		const today = moment();
 		const todayString = today.format("YYYY-MM-DD");
 
-		console.log(`Looking for scheduled notes for ${todayString}`);
-		console.log("Available scheduled notes:", this.settings.scheduledNotes);
+		console.log(
+			`[Scheduler] Checking for notes to open on startup for ${todayString}`
+		);
 
 		const schedulesToOpen = this.settings.scheduledNotes.filter(
-			(note) => note.enabled && this.shouldOpenToday(note, today)
+			(note) =>
+				note.enabled &&
+				this.isDueToOpen(note, today) &&
+				note.lastOpened !== todayString
 		);
 
 		if (schedulesToOpen.length === 0) {
-			console.log("No scheduled notes found for today");
+			console.log(
+				"[Scheduler] No new scheduled notes found for startup today."
+			);
 			return;
 		}
 
 		let openedCount = 0;
-		schedulesToOpen.forEach(async (scheduled) => {
+		for (const scheduled of schedulesToOpen) {
 			const file = this.app.vault.getAbstractFileByPath(scheduled.path);
 
 			if (file instanceof TFile) {
-				console.log(`Opening scheduled file: ${scheduled.path}`);
+				console.log(
+					`[Scheduler] Opening scheduled file on startup: ${scheduled.path}`
+				);
+				// Open in new tab if multiple files, otherwise current tab
+				const leaf =
+					openedCount === 0
+						? this.app.workspace.getLeaf(false) // Use current active leaf for the first note
+						: this.app.workspace.getLeaf(true); // Create new leaf for subsequent notes
+
+				await leaf.openFile(file);
+
+				// Update last opened date only if successfully opened
+				scheduled.lastOpened = todayString;
+				openedCount++;
+			} else {
+				console.warn(
+					`[Scheduler] Scheduled file not found: ${scheduled.path}`
+				);
+				new Notice(`Scheduled note not found: ${scheduled.path}`);
+			}
+		}
+
+		if (openedCount > 0) {
+			await this.saveSettings();
+			new Notice(
+				`Opened ${openedCount} new scheduled note${
+					openedCount > 1 ? "s" : ""
+				} for today.`
+			);
+		}
+	}
+
+	/**
+	 * Opens all eligible scheduled notes for today via manual command,
+	 * overriding the 'lastOpened' flag.
+	 */
+	public async openEligibleScheduledNotes() {
+		const today = moment();
+		const todayString = today.format("YYYY-MM-DD");
+
+		console.log(
+			`[Scheduler] Opening all eligible scheduled notes via command for ${todayString}`
+		);
+
+		const schedulesToOpen = this.settings.scheduledNotes.filter(
+			(note) => note.enabled && this.isDueToOpen(note, today)
+		);
+
+		if (schedulesToOpen.length === 0) {
+			new Notice("No scheduled notes are due today.");
+			console.log(
+				"[Scheduler] No scheduled notes found for today via command."
+			);
+			return;
+		}
+
+		let openedCount = 0;
+		for (const scheduled of schedulesToOpen) {
+			const file = this.app.vault.getAbstractFileByPath(scheduled.path);
+
+			if (file instanceof TFile) {
+				console.log(
+					`[Scheduler] Opening scheduled file via command: ${scheduled.path}`
+				);
 				// Open in new tab if multiple files, otherwise current tab
 				const leaf =
 					openedCount === 0
@@ -106,47 +183,39 @@ export default class DailyNoteScheduler extends Plugin {
 
 				await leaf.openFile(file);
 
-				// Update last opened date
+				// Update last opened date (even if manually opened multiple times)
 				scheduled.lastOpened = todayString;
 				openedCount++;
 			} else {
-				console.log(`Scheduled file not found: ${scheduled.path}`);
+				console.warn(
+					`[Scheduler] Scheduled file not found: ${scheduled.path}`
+				);
 				new Notice(`Scheduled note not found: ${scheduled.path}`);
 			}
-		});
+		}
 
 		if (openedCount > 0) {
-			await this.saveSettings();
+			await this.saveSettings(); // Save updated lastOpened dates
 			new Notice(
 				`Opened ${openedCount} scheduled note${
 					openedCount > 1 ? "s" : ""
-				} for today`
+				} for today.`
 			);
 		}
 	}
 
-	private shouldOpenToday(
-		note: ScheduledNote,
-		today: moment.Moment
-	): boolean {
-		const todayString = today.format("YYYY-MM-DD");
-
-		// Don't open if already opened today
-		if (note.lastOpened === todayString) {
-			return false;
-		}
-
+	/**
+	 * Determines if a note is due to be opened today based on its schedule type.
+	 * This method does NOT consider the 'lastOpened' property.
+	 */
+	private isDueToOpen(note: ScheduledNote, today: moment.Moment): boolean {
 		switch (note.scheduleType) {
 			case "daily":
 				return true;
 
-			case "weekday":
-				const todayWeekday = today.format("dddd");
-				return note.day === todayWeekday;
-
-			case "weekly":
-				const weeklyDay = today.format("dddd");
-				return note.weeklyDay === weeklyDay;
+			case "weekly": // Covers both previous 'weekday' and 'weekly'
+				const todayWeekday = today.format("dddd"); // e.g., "Monday"
+				return note.weeklyDay === todayWeekday;
 
 			case "monthly":
 				const dayOfMonth = today.date();
@@ -156,12 +225,10 @@ export default class DailyNoteScheduler extends Plugin {
 				if (!note.startDate || !note.intervalDays) return false;
 
 				const startDate = moment(note.startDate);
+				// Ensure startDate is not in the future relative to today
+				if (today.isBefore(startDate, "day")) return false;
+
 				const daysSinceStart = today.diff(startDate, "days");
-
-				// Only open on or after start date
-				if (daysSinceStart < 0) return false;
-
-				// Check if today is an interval day
 				return daysSinceStart % note.intervalDays === 0;
 
 			default:
@@ -170,24 +237,34 @@ export default class DailyNoteScheduler extends Plugin {
 	}
 
 	async promptScheduleAndAdd(file: TFile) {
+		// Prevent adding the same note multiple times if it's already scheduled
+		if (this.settings.scheduledNotes.some((n) => n.path === file.path)) {
+			new Notice(
+				`"${file.basename}" is already scheduled. Modify it in settings.`
+			);
+			return;
+		}
+
 		const scheduleType = await this.selectScheduleTypePrompt();
-		if (!scheduleType) return;
+		if (!scheduleType) {
+			new Notice("Schedule creation cancelled.");
+			return;
+		}
 
 		const scheduleConfig = await this.getScheduleConfig(scheduleType);
-		if (!scheduleConfig) return;
-
-		// Remove any existing schedule for this file
-		this.settings.scheduledNotes = this.settings.scheduledNotes.filter(
-			(n) => n.path !== file.path
-		);
+		if (!scheduleConfig) {
+			new Notice("Schedule configuration cancelled.");
+			return;
+		}
 
 		// Create new scheduled note
 		const newSchedule: ScheduledNote = {
 			id: this.generateId(),
 			path: file.path,
-			scheduleType,
+			scheduleType: scheduleType as any, // Type assertion due to merged 'weekday'
 			enabled: true,
 			...scheduleConfig,
+			lastOpened: undefined, // Ensure lastOpened is reset for a new schedule
 		};
 
 		this.settings.scheduledNotes.push(newSchedule);
@@ -205,14 +282,12 @@ export default class DailyNoteScheduler extends Plugin {
 		switch (note.scheduleType) {
 			case "daily":
 				return "to open daily";
-			case "weekday":
-				return `to open every ${note.day}`;
 			case "weekly":
 				return `to open weekly on ${note.weeklyDay}`;
 			case "monthly":
 				return `to open monthly on day ${note.monthlyDay}`;
 			case "custom":
-				return `to open every ${note.intervalDays} days`;
+				return `to open every ${note.intervalDays} days (starting ${note.startDate})`;
 			default:
 				return "";
 		}
@@ -232,13 +307,9 @@ export default class DailyNoteScheduler extends Plugin {
 			case "daily":
 				return {};
 
-			case "weekday":
+			case "weekly": // Handles both previous 'weekday' and 'weekly' logic
 				const day = await this.selectDayPrompt();
-				return day ? { day } : null;
-
-			case "weekly":
-				const weeklyDay = await this.selectDayPrompt();
-				return weeklyDay ? { weeklyDay } : null;
+				return day ? { weeklyDay: day } : null;
 
 			case "monthly":
 				const monthlyDay = await this.selectMonthlyDayPrompt();
@@ -289,7 +360,9 @@ export default class DailyNoteScheduler extends Plugin {
 		});
 	}
 
-	onunload() {}
+	onunload() {
+		console.log("Daily Note Scheduler Plugin unloaded.");
+	}
 
 	async loadSettings() {
 		this.settings = Object.assign(
@@ -303,6 +376,10 @@ export default class DailyNoteScheduler extends Plugin {
 		await this.saveData(this.settings);
 	}
 }
+
+// -----------------------------------------------------------
+// Setting Tab
+// -----------------------------------------------------------
 
 class SchedulerSettingTab extends PluginSettingTab {
 	plugin: DailyNoteScheduler;
@@ -320,7 +397,7 @@ class SchedulerSettingTab extends PluginSettingTab {
 
 		if (this.plugin.settings.scheduledNotes.length === 0) {
 			containerEl.createEl("p", {
-				text: "No scheduled notes yet. Use the command palette to add the current note to a schedule.",
+				text: "No scheduled notes yet. Use the command palette to add the current note to a schedule, or manually open today's notes using the button below.",
 			});
 		}
 
@@ -328,55 +405,88 @@ class SchedulerSettingTab extends PluginSettingTab {
 			const description = this.plugin.getScheduleDescription(note);
 
 			new Setting(containerEl)
-				.setName(`${note.path}`)
+				.setName(
+					this.app.metadataCache.getFirstLinkpathDest(note.path, "")
+						?.basename || note.path
+				)
 				.setDesc(
-					`${description} (${note.enabled ? "Enabled" : "Disabled"})`
+					`${description} (Last opened: ${
+						note.lastOpened || "Never"
+					}) - ${note.enabled ? "Enabled" : "Disabled"}`
 				)
 				.addToggle((toggle) =>
 					toggle.setValue(note.enabled).onChange(async (value) => {
 						note.enabled = value;
 						await this.plugin.saveSettings();
-						this.display();
+						this.display(); // Refresh settings tab to show updated status
 					})
 				)
 				.addButton((btn) =>
-					btn.setButtonText("Remove").onClick(async () => {
-						this.plugin.settings.scheduledNotes =
-							this.plugin.settings.scheduledNotes.filter(
-								(n) => n.id !== note.id
+					btn
+						.setButtonText("Remove")
+						.setIcon("trash")
+						.onClick(async () => {
+							new Notice(
+								`Removing "${
+									this.app.metadataCache.getFirstLinkpathDest(
+										note.path,
+										""
+									)?.basename || note.path
+								}"...`
 							);
-						await this.plugin.saveSettings();
-						this.display();
-						new Notice(`Removed scheduled note`);
-					})
+							this.plugin.settings.scheduledNotes =
+								this.plugin.settings.scheduledNotes.filter(
+									(n) => n.id !== note.id
+								);
+							await this.plugin.saveSettings();
+							this.display(); // Refresh settings tab
+							new Notice(`Removed scheduled note`);
+						})
 				)
 				.addButton((btn) =>
-					btn.setButtonText("Open").onClick(async () => {
-						const file =
-							this.plugin.app.vault.getAbstractFileByPath(
-								note.path
-							);
-						if (file instanceof TFile) {
-							this.plugin.app.workspace
-								.getLeaf(false)
-								.openFile(file);
-							new Notice(`Opened ${file.basename}`);
-						}
-					})
+					btn
+						.setButtonText("Open")
+						.setIcon("documents")
+						.onClick(async () => {
+							const file =
+								this.plugin.app.vault.getAbstractFileByPath(
+									note.path
+								);
+							if (file instanceof TFile) {
+								await this.plugin.app.workspace
+									.getLeaf(false)
+									.openFile(file);
+								new Notice(`Opened ${file.basename}`);
+								// Optionally update lastOpened here, or keep it only for automated opens
+								// note.lastOpened = moment().format("YYYY-MM-DD");
+								// await this.plugin.saveSettings();
+								// this.display();
+							} else {
+								new Notice(`File not found: ${note.path}`);
+							}
+						})
 				);
 		});
 
+		containerEl.createEl("h3", { text: "Manual Actions" });
+
 		// Test button
 		new Setting(containerEl)
-			.setName("Test today's schedule")
-			.setDesc("Manually open today's scheduled notes.")
+			.setName("Open today's scheduled notes (manual)")
+			.setDesc(
+				"Manually open all scheduled notes that are due today. This will open notes even if they were already opened by the plugin today."
+			)
 			.addButton((btn) =>
-				btn.setButtonText("Open today's notes").onClick(() => {
-					(this.plugin as any).openScheduledNotes();
+				btn.setButtonText("Open Notes").onClick(() => {
+					this.plugin.openEligibleScheduledNotes(); // Call the command-like function
 				})
 			);
 	}
 }
+
+// -----------------------------------------------------------
+// Modals
+// -----------------------------------------------------------
 
 class ScheduleTypeModal extends Modal {
 	onSelect: (type: string | null) => void;
@@ -397,24 +507,19 @@ class ScheduleTypeModal extends Modal {
 				desc: "Open this note every day",
 			},
 			{
-				type: "weekday",
-				name: "Specific Weekday",
-				desc: "Open on a specific day of the week",
-			},
-			{
-				type: "weekly",
-				name: "Weekly",
-				desc: "Open once per week on a specific day",
+				type: "weekly", // Consolidated from 'weekday' and 'weekly'
+				name: "Weekly (Specific Day)",
+				desc: "Open once per week on a specific day (e.g., every Monday)",
 			},
 			{
 				type: "monthly",
 				name: "Monthly",
-				desc: "Open once per month on a specific day",
+				desc: "Open once per month on a specific day of the month",
 			},
 			{
 				type: "custom",
 				name: "Custom Interval",
-				desc: "Open every X days",
+				desc: "Open every X days, starting from a specified date",
 			},
 		];
 
@@ -426,6 +531,7 @@ class ScheduleTypeModal extends Modal {
 
 		options.forEach((option) => {
 			const optionDiv = buttonContainer.createDiv();
+			optionDiv.className = "scheduler-option-card"; // Add a class for potential styling
 			optionDiv.style.border =
 				"1px solid var(--background-modifier-border)";
 			optionDiv.style.borderRadius = "4px";
@@ -457,10 +563,9 @@ class ScheduleTypeModal extends Modal {
 
 		const cancelBtn = buttonContainer.createEl("button", {
 			text: "Cancel",
+			cls: "mod-warning", // Obsidian's class for a "red" or "cancel" button
 		});
 		cancelBtn.style.padding = "8px 16px";
-		cancelBtn.style.backgroundColor = "#dc3545";
-		cancelBtn.style.color = "white";
 		cancelBtn.style.marginTop = "8px";
 		cancelBtn.onclick = () => {
 			this.close();
@@ -489,7 +594,7 @@ class DaySelectModal extends Modal {
 
 	onOpen() {
 		const { contentEl } = this;
-		contentEl.createEl("h2", { text: "Select a day" });
+		contentEl.createEl("h2", { text: "Select a day of the week" });
 
 		const buttonContainer = contentEl.createDiv();
 		buttonContainer.style.display = "flex";
@@ -508,10 +613,10 @@ class DaySelectModal extends Modal {
 
 		const cancelBtn = buttonContainer.createEl("button", {
 			text: "Cancel",
+			cls: "mod-warning",
 		});
 		cancelBtn.style.padding = "8px 16px";
-		cancelBtn.style.backgroundColor = "#dc3545";
-		cancelBtn.style.color = "white";
+		cancelBtn.style.marginTop = "8px";
 		cancelBtn.onclick = () => {
 			this.close();
 			this.onSelect(null);
@@ -551,29 +656,28 @@ class MonthlyDayModal extends Modal {
 		const buttonContainer = contentEl.createDiv();
 		buttonContainer.style.display = "flex";
 		buttonContainer.style.gap = "8px";
+		buttonContainer.style.justifyContent = "flex-end"; // Align buttons to the right
 
 		const confirmBtn = buttonContainer.createEl("button", {
 			text: "Confirm",
+			cls: "mod-cta", // Obsidian's class for a primary action button
 		});
 		confirmBtn.style.padding = "8px 16px";
-		confirmBtn.style.backgroundColor = "#007acc";
-		confirmBtn.style.color = "white";
 		confirmBtn.onclick = () => {
 			const day = parseInt(input.value);
 			if (day >= 1 && day <= 31) {
 				this.close();
 				this.onSelect(day);
 			} else {
-				new Notice("Please enter a valid day between 1 and 31");
+				new Notice("Please enter a valid day between 1 and 31.");
 			}
 		};
 
 		const cancelBtn = buttonContainer.createEl("button", {
 			text: "Cancel",
+			cls: "mod-warning",
 		});
 		cancelBtn.style.padding = "8px 16px";
-		cancelBtn.style.backgroundColor = "#dc3545";
-		cancelBtn.style.color = "white";
 		cancelBtn.onclick = () => {
 			this.close();
 			this.onSelect(null);
@@ -622,13 +726,15 @@ class CustomIntervalModal extends Modal {
 		intervalInput.style.marginBottom = "16px";
 
 		// Start date input
-		const startLabel = form.createEl("label", { text: "Start date:" });
+		const startLabel = form.createEl("label", {
+			text: "Start date (inclusive):",
+		});
 		startLabel.style.display = "block";
 		startLabel.style.marginBottom = "4px";
 
 		const startInput = form.createEl("input");
 		startInput.type = "date";
-		startInput.value = moment().format("YYYY-MM-DD");
+		startInput.value = moment().format("YYYY-MM-DD"); // Default to today
 		startInput.style.width = "100%";
 		startInput.style.padding = "8px";
 		startInput.style.marginBottom = "16px";
@@ -636,13 +742,13 @@ class CustomIntervalModal extends Modal {
 		const buttonContainer = form.createDiv();
 		buttonContainer.style.display = "flex";
 		buttonContainer.style.gap = "8px";
+		buttonContainer.style.justifyContent = "flex-end";
 
 		const confirmBtn = buttonContainer.createEl("button", {
 			text: "Confirm",
+			cls: "mod-cta",
 		});
 		confirmBtn.style.padding = "8px 16px";
-		confirmBtn.style.backgroundColor = "#007acc";
-		confirmBtn.style.color = "white";
 		confirmBtn.onclick = () => {
 			const intervalDays = parseInt(intervalInput.value);
 			const startDate = startInput.value;
@@ -654,16 +760,17 @@ class CustomIntervalModal extends Modal {
 					startDate,
 				});
 			} else {
-				new Notice("Please enter valid interval days and start date");
+				new Notice(
+					"Please enter valid interval days (1 or more) and a start date."
+				);
 			}
 		};
 
 		const cancelBtn = buttonContainer.createEl("button", {
 			text: "Cancel",
+			cls: "mod-warning",
 		});
 		cancelBtn.style.padding = "8px 16px";
-		cancelBtn.style.backgroundColor = "#dc3545";
-		cancelBtn.style.color = "white";
 		cancelBtn.onclick = () => {
 			this.close();
 			this.onSelect(null);
