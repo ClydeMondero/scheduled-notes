@@ -1,11 +1,11 @@
 {
-	"id": "sample-plugin",
-	"name": "Sample Plugin",
+	"id": "scheduled-notes",
+	"name": "Scheduled Notes",
 	"version": "1.0.0",
 	"minAppVersion": "0.15.0",
-	"description": "Demonstrates some of the capabilities of the Obsidian API.",
-	"author": "Obsidian",
-	"authorUrl": "https://obsidian.md",
-	"fundingUrl": "https://obsidian.md/pricing",
+	"description": "A plugin for creating and managing scheduled notes within Obsidian, enhancing productivity and organization.",
+	"author": "Clyde Mondero",
+	"authorUrl": "https://clyde-mondero.onrender.com/",
+	"fundingUrl": "https://clyde-mondero.onrender.com/contact",
 	"isDesktopOnly": false
 }
